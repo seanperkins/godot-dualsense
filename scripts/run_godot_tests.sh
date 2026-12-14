@@ -32,6 +32,11 @@ run_godot() {
     fi
 }
 
+# Load the extension at startup to avoid Godot's first-import crash (godotengine/godot#111048).
+if [[ ! -e "$root/.godot/extension_list.cfg" ]]; then
+    mkdir -p "$root/.godot"
+    printf '%s\n' 'res://addons/godot_dualsense/godot_dualsense.gdextension' > "$root/.godot/extension_list.cfg"
+fi
 run_godot --import
 run_godot --quit-after 120 --script res://tests/godot/test_dualsense.gd
 if ! grep -Eq '^PASS: [1-9][0-9]* checks[[:space:]]*$' "$log"; then
