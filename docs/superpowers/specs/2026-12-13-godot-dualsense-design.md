@@ -1,4 +1,4 @@
-# Standalone Open-Source Godot 4.7 DualSense GDExtension (`godot-dualsense`) — Design Specification (Rev 3)
+# Standalone Open-Source Godot 4.7 DualSense GDExtension (`godot-dualsense`) — Design Specification (Rev 4)
 
 - **Repository:** `/Users/sean/sites/godot-dualsense` (MIT License — root `LICENSE` to be created)
 - **Godot Project & Addon Layout:** Root `project.godot` (Godot Asset Library / `godot-cpp-template` convention) with `addons/godot_dualsense/`, `demo/bench.tscn`, and `tests/godot/` resolving `res://addons/godot_dualsense/` directly with no duplicated addon tree.
@@ -82,12 +82,12 @@
 1. **Strict header isolation:** Nothing in `src/core/` may `#include` any Godot, Apple, `hidapi`, or OS header. `dualsense_core` compiles as a standalone static library linked into both `dualsense_core_tests` and the GDExtension shared library.
 2. **Single-owner desired state, structured coalescing & dirty sync:**
    - `DualSenseManager` is the SOLE owner of per-device desired `OutputState`, per-feature dirty bitmask (`DIRTY_LEFT_TRIGGER`, `DIRTY_RIGHT_TRIGGER`, `DIRTY_LIGHTBAR`, `DIRTY_PLAYER_LEDS`, `DIRTY_MIC_LED`, `DIRTY_RUMBLE`), and `OutputRoute`.
-   - Backends NEVER coalesce raw serialized byte buffers (which would drop orthogonal dirty fields between back-to-back flushes!). Instead, each per-device pending slot in the writer merges structured state: `pending_dirty |= incoming_dirty; pending_state = incoming_state;` (plus a separate `bool pending_lightbar_init` sent as its own standalone report first). The writer thread builds wire bytes (and increments the 4-bit BT sequence counter) right before the OS write syscall.
+   - Backends NEVER coalesce raw serialized byte buffers (which would drop orthogonal dirty fields between back-to-back flushes!) and NEVER do wholesale `pending_state = incoming_state` overwrites (which would clobber an already-queued `on_route_changing()` rumble clear!). Instead, each per-device pending slot merges strictly **per dirty bit**: `if (incoming_dirty & DIRTY_X) pending_state.x = incoming_state.x;` followed by `pending_dirty |= incoming_dirty;` (plus a separate `bool pending_lightbar_init` sent as its own standalone report first). The writer thread builds wire bytes (and increments the 4-bit BT sequence counter) right before the OS write syscall.
    - Whenever a backend signals `needs_full_sync` (late `IOHIDDevice` attach, `set_output_route()` change, or failed write recovery), `DualSenseManager` re-marks all active desired fields dirty and replays them cleanly. `lightbar_init_done` is marked true ONLY after the standalone lightbar-init write succeeds.
 3. **Flush semantics & lazy-init guard:**
    - `reset(id)`, `reset_all()`, `play_haptic(...)`, and `shutdown()` dispatch **immediately** (never deferred to a future `poll()`), guaranteeing `NOTIFICATION_WM_CLOSE_REQUEST` / `NOTIFICATION_PREDELETE` resets always enqueue immediately.
    - `reset()`, `reset_all()`, `flush()`, and `shutdown()` are **no-ops when the backend has not been lazily initialized yet**, so quitting from a menu or test never spins up hardware handles just to tear them down.
-   - Coalesced state setters (`set_trigger_*`, `set_lightbar`, `set_player_leds`, `set_mic_led`, `set_rumble`) mark dirty bits and are flushed via `flush()` (explicitly exposed) and automatically at the end of `poll()`. `DualSensePoller` runs `poll()` early (`process_priority = -100`) and calls `call_deferred("flush")` so scene `_process()` updates flush on the **same frame**.
+   - Coalesced state setters (`set_trigger_*`, `set_lightbar`, `set_player_leds`, `set_mic_led`, `set_rumble`) mark dirty bits and are flushed via `flush()` (explicitly exposed) and automatically at the end of `poll()`. `DualSensePoller` runs `poll()` early (`process_priority = -100`) and calls `call_deferred("_flush")` so scene `_process()` updates flush on the **same frame**.
 4. **Strict validation before casts or indexing:**
    - Every float input passes through `sanitize_unit(double v)` (`std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0`) or `sanitize_nonneg(double v, double max_v)`.
    - **ALL durations are clamped inside `DualSenseManager` (core) for every backend** via `sanitize_nonneg(duration, 10.0)` (`5.0` max for `play_haptic`) **before** converting to `int64_t` milliseconds — eliminating double-to-int64 overflow UB on `1e300`, `+Inf`, `-Inf`, or `NaN`.
@@ -96,12 +96,13 @@
    - **Exclusive handle ownership:**
      - On `hidapi` (Linux/Windows): each connected device has a dedicated per-device worker thread owning a `std::shared_ptr<HidDeviceWorker>`. Once opened on the main thread, that worker thread **exclusively owns** the `hid_device*` for `hid_read`, `hid_write`, `hid_error`, and `hid_close` (in the worker's cleanup / handle destructor). Main-thread `poll()` NEVER touches `hid_device*`; it only reads latest decoded `InputState` snapshots and error/disconnect flags from a mutex-guarded mailbox.
      - On macOS (`IOKit`): every held `IOHIDDeviceRef` is wrapped in a `std::shared_ptr<IOHidHandle>` (`CFRetain` on wrap, `CFRelease` on destruction). The background HID writer thread holds a `std::shared_ptr<MacWriterState>` and copies the `std::shared_ptr<IOHidHandle>` while invoking `IOHIDDeviceSetReport`. The writer NEVER closes handles or touches manager state; it only sets atomic failure flags. Main-thread `poll()` drops its reference on disconnect, so `CFRelease` executes strictly after any in-flight write finishes.
-   - **Exact `shutdown()` order (best-effort reset, bounded wait, UAF-proof detach):**
-     1. Enqueue best-effort final reset packets (triggers Off, rumble 0/0, player LEDs 0, mic LED Off, neutral lightbar) for all connected devices, set worker `stop_requested = true`, notify condition variables, and wait up to `250ms` on each worker's `exited` condition variable.
-     2. For each worker that exits within `250ms`: `join()` cleanly. For any worker still blocked inside an OS syscall (e.g., Windows `hid_write` up to 1000ms or sleeping BT `IOHIDDeviceSetReport`) at `250ms`: **`detach()`** it cleanly — the detached thread retains its `std::shared_ptr` (owning its context and handle until the syscall returns), and main-thread shutdown **skips** freeing that handle and **skips** `hid_exit()` so teardown never hangs, terminates, or UAFs.
+   - **Module pinning & `reloadable = false` (prevents unloaded-code SIGSEGV on detach):** Because Godot's `GDExtension::close_library` invokes `dlclose` / `FreeLibrary` after `uninitialize_module`, the extension binary is pinned in memory at init (Linux: linked with `-Wl,-z,nodelete`, verified in CI via `readelf -d … | grep -q NODELETE`; Windows: `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, ...)`; macOS: `dladdr` + `dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE)`), and `godot_dualsense.gdextension` sets `reloadable = false`. After detach, workers touch zero static/global library state (no function-local statics, no global logger, no `hidapi` globals) — all worker state lives strictly inside the worker's `std::shared_ptr`.
+   - **Exact 6-step `shutdown()` order (best-effort reset, single shared 250ms budget, UAF-proof detach):**
+     1. Enqueue best-effort final reset packets (triggers Off, rumble 0/0, player LEDs 0, mic LED Off, neutral lightbar) for all connected devices, set worker `stop_requested = true`, and notify condition variables. Workers observing `stop_requested == true` immediately skip `hid_read_timeout`, drain any remaining `pending_dirty != 0` (the final reset packet!) one last time, and signal `exited`.
+     2. Wait against a **single shared deadline** (`steady_clock::now() + 250ms` across all workers combined) for each worker's `exited` condition variable. For each worker that exits before the deadline: `join()` cleanly. For any worker still blocked inside an OS syscall (e.g., Windows `hid_write` up to 1000ms or sleeping BT `IOHIDDeviceSetReport`) at the deadline: **`detach()`** it cleanly — the detached thread retains its `std::shared_ptr` (owning its context and handle until the syscall returns), and main-thread shutdown **skips** closing that handle.
      3. Remove `NSNotificationCenter` observers (macOS).
      4. Set all CoreHaptics `stoppedHandler`/`resetHandler` to `nil` and stop all continuous players and engines (macOS).
-     5. Unregister `IOHIDManager` callbacks (`NULL`), unschedule from main RunLoop, close `IOHIDManager` (macOS); if all `hidapi` workers joined cleanly, call `hid_exit()`.
+     5. Unregister `IOHIDManager` callbacks (`NULL`) and unschedule `IOHIDManager` from the main RunLoop (macOS); **only if all macOS writers joined cleanly**, call `IOHIDManagerClose` and `CFRelease(manager)` (if a macOS writer was detached, skip `IOHIDManagerClose`/`CFRelease` so the manager does not close an in-flight device session). On `hidapi`, **only if all workers joined cleanly**, call `hid_exit()`.
      6. Destroy backend shell (any detached worker owns its own `std::shared_ptr` state independently).
 6. **Main-thread signals & deterministic slot IDs:**
    - Backends never call Godot `emit_signal` from OS/worker callbacks. Connect/disconnect events queue into a mutex-guarded vector drained strictly inside `poll()`.
@@ -122,8 +123,8 @@ Quantization helpers:
 - `zone(p) = clamp(int(round(p * 9.0)), 0, 9)` (10 discrete trigger zones `0..9`)
 - `level(s) = clamp(int(round(s * 8.0)), 0, 8)` (0 = off, 1..8 = encoded strength `0..7`)
 
-Range normalization helper for strict-order effects (`Weapon`, `Slope`) required by Apple's `GCDualSenseAdaptiveTrigger.h` (`endPosition > startPosition`):
-- `normalize_range(start, end)`: `s = sanitize_unit(start)`, `e = sanitize_unit(end)`; if `e <= s`, clamp `s = min(s, 0.95)` and set `e = min(1.0, s + 0.05)` — applied consistently in core before both native `GameController` and raw HID encoding!
+Range normalization helper for strict-order effects (`Weapon`, `Slope`) required by Apple's `GCDualSenseAdaptiveTrigger.h` (`float` `endPosition > startPosition`):
+- `normalize_range(start, end) -> {float s, float e}`: narrow after clamping (`float s = static_cast<float>(sanitize_unit(start))`, `float e = static_cast<float>(sanitize_unit(end))`); if `e - s < 1e-3f`, clamp `s = std::min(s, 0.95f)` and set `e = std::min(1.0f, s + 0.05f)` — guarantees strict `e > s` in IEEE `float32` (preventing `(0.5, 0.500000001)` or `(0.99999999, 1.0)` from collapsing to equal floats!) before both native `GameController` and raw HID encoding.
 
 1. **Off (`mode = 0x05`):** `d[0] = 0x05`, `d[1..10] = 0`.
 2. **Feedback (`mode = 0x21`):**
@@ -251,7 +252,7 @@ Uses static-linked `hidapi` pinned to commit `d3013f0af3f4029d82872c1a9487ea461a
   - Upon `hid_open_path` success on the main thread, ownership of `hid_device*` is transferred into a `std::shared_ptr<HidDeviceWorker>` and a per-device worker thread is spawned. All subsequent `hid_get_feature_report`, `hid_read_timeout`, `hid_write`, `hid_error`, and `hid_close` calls for that device run **exclusively** on that single worker thread!
   - **Unconditional Bluetooth `0x31` Activation:** On Bluetooth (`bus_type == HID_API_BUS_BLUETOOTH`), the worker immediately calls `hid_get_feature_report` with a 64-byte buffer (`buf[0] = 0x05`), treating the return length as untrusted, to switch the DualSense into full 78-byte `0x31` input mode.
   - **Standalone Lightbar Boot-Pulse Clear:** On connect, `pending_lightbar_init = true` causes the worker to write the standalone `build_lightbar_init_common()` packet BEFORE any merged `OutputPacketSpec` packet.
-  - **Worker Loop:** Wakes on pending output notifications or short `4ms` `hid_read_timeout` ticks; drains up to 64 queued input reports per cycle via `src/core/hid_protocol.cpp` into a mutex-guarded `InputState` snapshot; writes merged `OutputPacketSpec` bytes (with per-device monotonic 4-bit BT sequence counter) whenever `pending_dirty != 0`. On `hid_read < 0` or `hid_write < 0`, sets `disconnected = true` and exits cleanly (closing `hid_device*` in the worker before exiting).
+  - **Worker Loop:** Wakes on pending output notifications or short `4ms` `hid_read_timeout` ticks; drains up to 64 queued input reports per cycle via `src/core/hid_protocol.cpp` into a mutex-guarded `InputState` snapshot; writes merged `OutputPacketSpec` bytes (with per-device monotonic 4-bit BT sequence counter) whenever `pending_dirty != 0`. Once `stop_requested == true`, skips `hid_read_timeout`, drains any final `pending_dirty != 0` once, closes `hid_device*` before exiting, and signals `exited`. On `hid_read < 0` or `hid_write < 0`, sets `disconnected = true`, closes `hid_device*`, and exits cleanly.
 - **Linux `udev` Rule (`packaging/70-dualsense.rules`):**
   - Uses valid single-quoted alternation syntax:
     - USB: `KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6|0df2", TAG+="uaccess"`
@@ -259,7 +260,7 @@ Uses static-linked `hidapi` pinned to commit `d3013f0af3f4029d82872c1a9487ea461a
   - Verified in Linux CI with `udevadm verify packaging/70-dualsense.rules` (never recommends `MODE="0666"`).
 
 ### 4.3 Editor, Headless, & Test Isolation
-- Hardware backend initialization is **lazy** (deferred until first `poll()`, `flush()`, or active output/query call — never at `MODULE_INITIALIZATION_LEVEL_SCENE` library load!).
+- Hardware backend initialization is **lazy** (deferred until first `poll()` or active output/query call — never at `MODULE_INITIALIZATION_LEVEL_SCENE` library load, and `flush()` / `reset()` / `reset_all()` / `shutdown()` remain no-ops when uninitialized!).
 - Backend selection automatically uses **`NullBackend`** (0 devices, zero OS/HID calls) when ANY of:
   1. `Engine::get_singleton()->is_editor_hint()` is true,
   2. `DisplayServer::get_singleton() == nullptr || DisplayServer::get_singleton()->get_name() == "headless"` (unless env `GODOT_DUALSENSE_ALLOW_HEADLESS_HARDWARE=1`),
@@ -325,7 +326,7 @@ Registered with `GDREGISTER_ABSTRACT_CLASS(DualSense)` and `Engine::get_singleto
 | Diagnostics | `get_backend_diagnostics() -> Dictionary` | Sanitized backend-level `{backend, initialized, device_count, permission_warning, error}` (works with 0 devices) |
 
 ### Addon & Optional Autoload (`addons/godot_dualsense/`)
-- `addons/godot_dualsense/godot_dualsense.gdextension` (`compatibility_minimum = "4.3"`, mapping `macos`, `linux.x86_64`, `windows.x86_64`).
+- `addons/godot_dualsense/godot_dualsense.gdextension` (`compatibility_minimum = "4.3"`, `reloadable = false`, mapping `macos`, `linux.x86_64`, `windows.x86_64`).
 - `addons/godot_dualsense/plugin.cfg`, `plugin.gd`, and `dualsense_poller.gd`: parse-safe autoload using dynamic `Engine.get_singleton(&"DualSense")` (zero bare `DualSense` identifier), running `poll()` at `process_priority = -100`, calling `call_deferred("_flush")` for same-frame output delivery, and calling `_ds.call("reset_all")` on `NOTIFICATION_WM_CLOSE_REQUEST`.
 
 ---
@@ -340,13 +341,13 @@ Registered with `GDREGISTER_ABSTRACT_CLASS(DualSense)` and `Engine::get_singleto
 - Options: `DUALSENSE_BUILD_GDEXTENSION=ON`, `DUALSENSE_BUILD_TESTS=ON`, `DUALSENSE_ENABLE_TEST_HOOKS=OFF` (strictly `OFF` by default and in `release.yml`).
 - Outputs:
   - macOS (`CMAKE_OSX_ARCHITECTURES="arm64;x86_64"`, `CMAKE_OSX_DEPLOYMENT_TARGET=12.3`, `-fobjc-arc`, `-Wl,-dead_strip`): `libgodot_dualsense.macos.dylib`
-  - Linux: `libgodot_dualsense.linux.x86_64.so`
+  - Linux: `libgodot_dualsense.linux.x86_64.so` (linked with `-Wl,-z,nodelete`)
   - Windows: `godot_dualsense.windows.x86_64.dll`
 - `scripts/build.sh` clones/verifies exact pinned `godot-cpp` SHA into `third_party/godot-cpp`, runs CMake Release + `ctest --output-on-failure`, copies + strips + ad-hoc codesigns `libgodot_dualsense.macos.dylib` into `addons/godot_dualsense/bin/`, and checks `lipo -info`.
 - Compiled binaries (`addons/godot_dualsense/bin/*.dylib|*.so|*.dll`), `build/`, `.tmp/`, and `third_party/` are gitignored in `godot-dualsense` (distributed via GitHub Releases zips + `SHA256SUMS.txt`). Game repos (`robot-battler`, `dualsense-defusal`) install the built `addons/godot_dualsense/` folder locally (initially macOS universal `.dylib`, with a clear README/script note on syncing Linux/Windows binaries from GitHub Releases before exporting to those OSes).
 
 ### 6.2 GitHub Actions (`.github/workflows/ci.yml` & `release.yml`)
-- Runners: `macos-15`, `ubuntu-latest` (installs `libudev-dev`, runs `udevadm verify packaging/70-dualsense.rules`), `windows-latest`.
+- Runners: `macos-15`, `ubuntu-latest` (installs `libudev-dev`, runs `udevadm verify packaging/70-dualsense.rules` and `readelf -d addons/godot_dualsense/bin/libgodot_dualsense.linux.x86_64.so | grep -q NODELETE`), `windows-latest`.
 - Top-level `permissions: contents: read`; `contents: write` ONLY on the release publish job triggered by `v*` tags. No `pull_request_target`.
 - Every third-party action pinned to a full 40-char commit SHA.
 - CI downloads Godot 4.7 binary verified by SHA256 checksum to run `scripts/run_godot_tests.sh`.
@@ -355,15 +356,15 @@ Registered with `GDREGISTER_ABSTRACT_CLASS(DualSense)` and `Engine::get_singleto
 ### 6.3 Native C++ & Headless Godot Test Suites
 - **`tests/cpp/` (`dualsense_core_tests`):**
   1. IEEE CRC32 (`"123456789"` → `0xCBF43926`) and BT `0x31` output CRC (`0xA2` prefix).
-  2. All 5 trigger encodings (`off`, `feedback`, `weapon`, `vibration`, `slope` ramping `[from, to]` with zones `> to` zeroed + degenerate `end <= start` normalization), `strength == 0` → `Off`, NaN/Inf/out-of-range sanitization.
+  2. All 5 trigger encodings (`off`, `feedback`, `weapon`, `vibration`, `slope` ramping `[from, to]` with zones `> to` zeroed + float32 `normalize_range` including `(0.5, 0.500000001)` and `(0.99999999, 1.0)`), `strength == 0` → `Off`, NaN/Inf/out-of-range sanitization.
   3. USB `0x02` (48B) & BT `0x31` (78B) output builders, standalone `build_lightbar_init_common()` (`b[39]=0x02, b[41]=0x02`, no RGB flag), player LED masks (`count 2 -> 0b01010 = 10`, etc.), mic LED, lightbar, rumble flags.
   4. USB `0x01` (64B) & BT `0x31` (78B) input decoders: BT 60-byte truncated `0x31` rejected; BT `0x31` corrupted CRC rejected; BT `0x31` mic frame (`buf[1] & 0x02 != 0`) rejected; short 10B `0x01` rejected; gyro `±1440 -> ±pi / 2` rad/s; accel canonical transforms (`hid_accel_to_canonical` AND `gcmotion_accel_to_canonical` for BOTH `hasGravityAndUserAcceleration == true` and total-only `false`); touchpad dual-finger + inactive bit `0x80` + `mute_pressed`; battery states.
   5. `DualSenseManager` + `MockBackend`:
      - Connect/disconnect event queue, lowest-unused ID reuse, multi-controller isolation, reversed discovery (`GC A,B` vs `HID B,A`) disabling raw HID on ambiguous slots without cross-wiring.
-     - Structured coalescing (orthogonal `DIRTY_LIGHTBAR` + `DIRTY_LEFT_TRIGGER` merged without drop; standalone `lightbar_init` sent before RGB; `needs_full_sync` replay on late attach / failed write).
+     - Structured per-dirty-bit field merging (orthogonal `DIRTY_LIGHTBAR` + `DIRTY_LEFT_TRIGGER` merged without drop; `ROUTE_RAW_HID -> ROUTE_AUTO` with active rumble + player LEDs while writer queue has not yet drained preserves raw `(0, 0)` rumble clear; standalone `lightbar_init` sent before RGB; `needs_full_sync` replay on late attach / failed write).
      - Layered `base_rumble` + `haptic_overlay` (`max` composition; overlay expiry preserves base rumble), route-gated 2000ms HID keepalive (NOT fired when `uses_hid_rumble == false`), `on_route_changing` quiescing old route rumble before replay.
      - Duration clamping (`1e300`, `+Inf`, `-Inf`, `NaN`) and invalid int/enum/index matrix (`-1`, `max+1`, `INT64_MAX`).
-     - Threading & teardown safety: (a) write blocking past `250ms` during `shutdown()` proves handle/context is NOT closed/freed while writer is still in flight; (b) read failure while a write is in flight proves handle is NOT closed/freed before writer releases; (c) exact 5-step shutdown order when workers exit cleanly.
+     - Threading & teardown safety: (a) write blocking past the shared `250ms` deadline during `shutdown()` proves handle/manager/context are NOT closed/freed while writer is still in flight (and detached worker completes cleanly without touching static state); (b) macOS removal notification arriving during an in-flight write AND `hidapi` read failure while a write is queued prove no premature close/free before the writer finishes; (c) exact 6-step `shutdown()` sequence (including final reset drain on `stop_requested`) when workers exit cleanly.
 - **`tests/godot/` + `scripts/run_godot_tests.sh`:**
   - Runs headless Godot 4.7 foreground with temp `HOME=`, hard-failing on `SCRIPT ERROR`, `Parse Error`, or zero passing checks (`godot-project-workflow`).
   - Verifies `Engine.has_singleton(&"DualSense")`, `DualSense` cannot be `.new()`-instantiated, all methods/constants/signals exist, `get_backend_diagnostics()` reports `"null"` in headless mode (no real hardware actuated), invalid IDs/enums/NaN/Inf/INT64_MAX are safe no-ops, and Godot exits with zero leaked objects.
