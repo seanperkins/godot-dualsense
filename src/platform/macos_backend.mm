@@ -69,26 +69,25 @@ struct MacWriterState {
             });
             const auto device = paired;
             const auto revision = paired_revision;
-            const auto output = std::exchange(pending, {});
+            auto output = std::exchange(pending, {});
             const bool stopping = stop_requested;
             lock.unlock();
 
             if (device && revision == topology_revision.load()) {
-                auto dirty = output.pending_dirty;
                 if (output.pending_lightbar_init && !device->lightbar_init_done.load()) {
                     device->lightbar_init_done = send(*device, build_lightbar_init_common());
                     if (!device->lightbar_init_done.load()) {
-                        dirty &= ~DIRTY_LIGHTBAR;
+                        output.pending_dirty &= ~DIRTY_LIGHTBAR;
                     }
                     std::lock_guard relock(mutex);
-                    const bool keep_clear = (dirty & DIRTY_RUMBLE) != 0 && output.pending_state.rumble == RumbleState{};
-                    dirty &= macos_raw_hid_mask(current_route);
-                    if (keep_clear) {
-                        dirty |= DIRTY_RUMBLE;
+                    output.prune_for_route(macos_raw_hid_mask(current_route), false);
+                    output.pending_dirty &= ~pending.pending_dirty;
+                    if (!stopping && stop_requested) {
+                        output.pending_dirty = 0;
                     }
                 }
-                if (dirty != 0 && revision == topology_revision.load()) {
-                    send(*device, build_common_output(output.pending_state, dirty));
+                if (output.pending_dirty != 0 && revision == topology_revision.load()) {
+                    send(*device, build_common_output(output.pending_state, output.pending_dirty));
                 }
             }
             if (stopping) {
@@ -151,8 +150,8 @@ struct MacDevice {
     std::array<id<CHHapticAdvancedPatternPlayer>, 2> rumble_players{};
     RumbleState applied_rumble;
     std::array<bool, 2> rumble_failed{};
+    std::array<bool, 2> rumble_channel_restart{};
     std::optional<Clock::time_point> rumble_retry_at;
-    bool rumble_needs_sync = false;
     std::vector<OneShot> one_shots;
     uint64_t haptics_played = 0;
     std::string last_haptic_error;
@@ -191,9 +190,10 @@ CHHapticEngine *start_engine(MacDevice &device, HapticLocality locality) {
         entry.engine.resetHandler = ^{ restart->store(true); };
     }
     if (entry.engine_needs_restart->exchange(false)) {
-        if ((locality == HapticLocality::Left && device.rumble_players[0]) ||
-            (locality == HapticLocality::Right && device.rumble_players[1])) {
-            device.rumble_needs_sync = true;
+        if (locality == HapticLocality::Left && device.rumble_players[0]) {
+            device.rumble_channel_restart[0] = true;
+        } else if (locality == HapticLocality::Right && device.rumble_players[1]) {
+            device.rumble_channel_restart[1] = true;
         }
         NSError *error = nil;
         if (![entry.engine startAndReturnError:&error]) {
@@ -226,13 +226,13 @@ void stop_rumble_channel(MacDevice &device, int index) {
         device.applied_rumble.weak = 0.0;
     }
     device.rumble_failed[index] = false;
+    device.rumble_channel_restart[index] = false;
 }
 
 void stop_rumble(MacDevice &device) {
     stop_rumble_channel(device, 0);
     stop_rumble_channel(device, 1);
     device.rumble_retry_at.reset();
-    device.rumble_needs_sync = false;
 }
 
 void stop_all_players(MacDevice &device) {
@@ -259,9 +259,14 @@ void stop_engines(MacDevice &device) {
     }
 }
 
+bool channel_needs_restart(MacDevice &device, int index) {
+    const auto locality = index == 0 ? HapticLocality::Left : HapticLocality::Right;
+    return device.rumble_channel_restart[index] ||
+           (device.rumble_players[index] && engine_slot(device, locality).engine_needs_restart->load());
+}
+
 bool needs_rumble_restart(MacDevice &device) {
-    return (device.rumble_players[0] && engine_slot(device, HapticLocality::Left).engine_needs_restart->load()) ||
-           (device.rumble_players[1] && engine_slot(device, HapticLocality::Right).engine_needs_restart->load());
+    return channel_needs_restart(device, 0) || channel_needs_restart(device, 1);
 }
 
 bool start_rumble_player(MacDevice &device, int index, HapticLocality locality, double strength, double sharpness) {
@@ -290,11 +295,10 @@ bool start_rumble_player(MacDevice &device, int index, HapticLocality locality, 
 }
 
 void set_rumble(MacDevice &device, RumbleState rumble) {
-    const bool left_restart = device.rumble_players[0] && engine_slot(device, HapticLocality::Left).engine_needs_restart->load();
-    const bool right_restart = device.rumble_players[1] && engine_slot(device, HapticLocality::Right).engine_needs_restart->load();
-    const bool update_left = (rumble.strong != device.applied_rumble.strong) || device.rumble_failed[0] || left_restart;
-    const bool update_right = (rumble.weak != device.applied_rumble.weak) || device.rumble_failed[1] || right_restart;
-    device.rumble_needs_sync = false;
+    const bool update_left = (rumble.strong != device.applied_rumble.strong) || device.rumble_failed[0] ||
+                             channel_needs_restart(device, 0);
+    const bool update_right = (rumble.weak != device.applied_rumble.weak) || device.rumble_failed[1] ||
+                              channel_needs_restart(device, 1);
     if (!update_left && !update_right) {
         return;
     }
@@ -468,17 +472,18 @@ public:
                     std::remove_if(device->one_shots.begin(), device->one_shots.end(),
                                    [now](const auto &shot) { return now >= shot.ends_at; }),
                     device->one_shots.end());
-                device->rumble_needs_sync |= needs_rumble_restart(*device);
                 if (device->rumble_retry_at && now >= *device->rumble_retry_at) {
                     device->rumble_retry_at.reset();
-                    device->rumble_needs_sync = true;
+                    device->rumble_channel_restart[0] |= device->rumble_failed[0];
+                    device->rumble_channel_restart[1] |= device->rumble_failed[1];
                 }
+                const bool rumble_sync = needs_rumble_restart(*device);
                 const auto *hid = slot == paired_slot_ ? writer_->paired.get() : nullptr;
                 devices_out.push_back({slot, device->generation,
                                        hid ? hid->product_id : controller_product_id(device->controller),
                                        static_cast<int>(device->controller.playerIndex),
                                        hid ? hid->transport : Transport::Unknown, read_input(device->controller),
-                                       device->rumble_needs_sync || (hid && raw_needs_sync)});
+                                       rumble_sync || (hid && raw_needs_sync)});
             }
         }
     }

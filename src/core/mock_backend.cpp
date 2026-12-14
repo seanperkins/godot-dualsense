@@ -27,6 +27,7 @@ struct MockBackend::Worker {
     std::shared_ptr<ManagerHolder> holder;
     BackendDeviceSnapshot snapshot;
     PendingWriteSlot pending;
+    MockMode mode = MockMode::MacOS;
     OutputRoute route = OutputRoute::Auto;
     bool connected = true;
     bool disconnect_on_write_failure = false;
@@ -103,6 +104,7 @@ void MockBackend::initialize() {
 
 void MockBackend::start_worker(ThreadEntry &entry) {
     entry.worker->holder = holder_;
+    entry.worker->mode = mode_;
     entry.worker->disconnect_on_write_failure = mode_ == MockMode::HidApi;
     entry.worker->pending.pending_lightbar_init = mode_ == MockMode::HidApi;
     entry.thread = std::thread(run_worker, entry.worker);
@@ -152,13 +154,20 @@ void MockBackend::run_worker(std::shared_ptr<Worker> worker) {
             break;
         }
         const bool final_drain = worker->stop_requested;
-        const auto batch = std::exchange(worker->pending, {});
+        auto batch = std::exchange(worker->pending, {});
         const auto pairing_generation = worker->pairing_generation;
         bool ready = true;
         if (batch.pending_lightbar_init && !worker->lightbar_init_done) {
             ready = write(batch, true, final_drain) &&
                     worker->connected && pairing_generation == worker->pairing_generation;
             worker->lightbar_init_done = ready;
+            if (worker->mode == MockMode::MacOS) {
+                batch.prune_for_route(macos_raw_hid_mask(worker->route), false);
+            }
+            batch.pending_dirty &= ~worker->pending.pending_dirty;
+            if (!final_drain && worker->stop_requested) {
+                batch.pending_dirty = 0;
+            }
         }
         if (ready && batch.pending_dirty) {
             write(batch, false, final_drain);

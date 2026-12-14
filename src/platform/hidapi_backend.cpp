@@ -60,6 +60,13 @@ struct HidDeviceWorker {
             if (output.pending_lightbar_init && !lightbar_init_done) {
                 ok = send(build_lightbar_init_common(), sequence);
                 lightbar_init_done = ok;
+                if (ok) {
+                    std::lock_guard lock(mutex);
+                    output.pending_dirty &= ~pending.pending_dirty;
+                    if (!stopping && stop_requested) {
+                        output.pending_dirty = 0;
+                    }
+                }
             }
             if (ok && output.pending_dirty != 0) {
                 ok = send(build_common_output(output.pending_state, output.pending_dirty), sequence);

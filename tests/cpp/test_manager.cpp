@@ -511,6 +511,28 @@ void route_prunes_stale_hid_fields() {
         CHECK((clear_write.dirty & DIRTY_RUMBLE) != 0);
         CHECK(clear_write.report[2] == 0 && clear_write.report[3] == 0);
     }
+
+    // Same-route reset/shutdown arriving while lightbar_init is in flight suppresses superseded nonzero fields.
+    Fixture f4(MockMode::MacOS);
+    f4.mock->connect(10);
+    f4.mock->set_raw_devices({10});
+    f4.manager.poll(0);
+    CHECK(f4.mock->wait_idle(10));
+    f4.manager.set_output_route(1); // RAW_HID
+    f4.mock->block_writes(10);
+    f4.manager.set_lightbar({1, 0, 0});
+    f4.manager.set_rumble(1, 1);
+    f4.manager.flush();
+    CHECK(f4.mock->wait_for_blocked_write(10)); // blocked inside lightbar_init
+    f4.manager.reset();
+    f4.probe->release_blocked_writes();
+    CHECK(f4.mock->wait_idle(10));
+    const auto post_init = f4.probe->snapshot().writes;
+    CHECK(post_init.size() == 2);
+    CHECK(post_init[0].lightbar_init);
+    CHECK(!post_init[1].lightbar_init);
+    CHECK(post_init[1].report[2] == 0 && post_init[1].report[3] == 0);
+    CHECK(post_init[1].report[44] == 0 && post_init[1].report[45] == 0 && post_init[1].report[46] == 0);
 }
 } // namespace
 
