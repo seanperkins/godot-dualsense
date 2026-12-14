@@ -1,0 +1,18 @@
+config_version=5
+
+[application]
+
+config/name="DualSense Bench"
+run/main_scene="res://demo/bench.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=1120
+window/size/viewport_height=860
+window/size/window_width_override=1120
+window/size/window_height_override=860
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
