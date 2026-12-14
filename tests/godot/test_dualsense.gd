@@ -30,16 +30,12 @@ var _device_events := 0
 class CountingSingleton extends Object:
 	var polls := 0
 	var flushes := 0
-	var resets := 0
 
 	func poll() -> void:
 		polls += 1
 
 	func flush() -> void:
 		flushes += 1
-
-	func reset_all() -> void:
-		resets += 1
 
 
 func _initialize() -> void:

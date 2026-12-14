@@ -55,6 +55,7 @@ struct MacWriterState {
     std::mutex mutex;
     std::condition_variable changed;
     PendingWriteSlot pending;
+    OutputRoute current_route = OutputRoute::Auto;
     std::atomic<uint64_t> topology_revision{0};
     uint64_t paired_revision = 0;
     bool stop_requested = false;
@@ -78,6 +79,12 @@ struct MacWriterState {
                     device->lightbar_init_done = send(*device, build_lightbar_init_common());
                     if (!device->lightbar_init_done.load()) {
                         dirty &= ~DIRTY_LIGHTBAR;
+                    }
+                    std::lock_guard relock(mutex);
+                    const bool keep_clear = (dirty & DIRTY_RUMBLE) != 0 && output.pending_state.rumble == RumbleState{};
+                    dirty &= macos_raw_hid_mask(current_route);
+                    if (keep_clear) {
+                        dirty |= DIRTY_RUMBLE;
                     }
                 }
                 if (dirty != 0 && revision == topology_revision.load()) {
@@ -210,13 +217,20 @@ CHHapticPattern *make_pattern(double intensity, double sharpness, double duratio
     return [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:error];
 }
 
-void stop_rumble(MacDevice &device) {
-    for (auto &player : device.rumble_players) {
-        [player stopAtTime:CHHapticTimeImmediate error:nil];
-        player = nil;
+void stop_rumble_channel(MacDevice &device, int index) {
+    [device.rumble_players[index] stopAtTime:CHHapticTimeImmediate error:nil];
+    device.rumble_players[index] = nil;
+    if (index == 0) {
+        device.applied_rumble.strong = 0.0;
+    } else {
+        device.applied_rumble.weak = 0.0;
     }
-    device.applied_rumble = {};
-    device.rumble_failed = {};
+    device.rumble_failed[index] = false;
+}
+
+void stop_rumble(MacDevice &device) {
+    stop_rumble_channel(device, 0);
+    stop_rumble_channel(device, 1);
     device.rumble_retry_at.reset();
     device.rumble_needs_sync = false;
 }
@@ -276,18 +290,30 @@ bool start_rumble_player(MacDevice &device, int index, HapticLocality locality, 
 }
 
 void set_rumble(MacDevice &device, RumbleState rumble) {
-    const bool any_failed = device.rumble_failed[0] || device.rumble_failed[1];
-    if (rumble == device.applied_rumble && !device.rumble_needs_sync && !any_failed && !needs_rumble_restart(device)) {
+    const bool left_restart = device.rumble_players[0] && engine_slot(device, HapticLocality::Left).engine_needs_restart->load();
+    const bool right_restart = device.rumble_players[1] && engine_slot(device, HapticLocality::Right).engine_needs_restart->load();
+    const bool update_left = (rumble.strong != device.applied_rumble.strong) || device.rumble_failed[0] || left_restart;
+    const bool update_right = (rumble.weak != device.applied_rumble.weak) || device.rumble_failed[1] || right_restart;
+    device.rumble_needs_sync = false;
+    if (!update_left && !update_right) {
         return;
     }
-    stop_rumble(device);
-    const bool left_ok = start_rumble_player(device, 0, HapticLocality::Left, rumble.strong, 0.15);
-    const bool right_ok = start_rumble_player(device, 1, HapticLocality::Right, rumble.weak, 0.85);
-    device.applied_rumble.strong = left_ok ? rumble.strong : 0.0;
-    device.applied_rumble.weak = right_ok ? rumble.weak : 0.0;
-    device.rumble_failed = {!left_ok, !right_ok};
-    if (!left_ok || !right_ok) {
+    if (update_left) {
+        stop_rumble_channel(device, 0);
+        const bool ok = start_rumble_player(device, 0, HapticLocality::Left, rumble.strong, 0.15);
+        device.applied_rumble.strong = ok ? rumble.strong : 0.0;
+        device.rumble_failed[0] = !ok;
+    }
+    if (update_right) {
+        stop_rumble_channel(device, 1);
+        const bool ok = start_rumble_player(device, 1, HapticLocality::Right, rumble.weak, 0.85);
+        device.applied_rumble.weak = ok ? rumble.weak : 0.0;
+        device.rumble_failed[1] = !ok;
+    }
+    if (device.rumble_failed[0] || device.rumble_failed[1]) {
         device.rumble_retry_at = Clock::now() + 250ms;
+    } else {
+        device.rumble_retry_at.reset();
     }
 }
 
@@ -547,6 +573,7 @@ public:
         if (writer_->paired_revision != writer_->topology_revision.load()) {
             return;
         }
+        writer_->current_route = new_route;
         writer_->pending.prune_for_route(macos_raw_hid_mask(new_route), new_route == OutputRoute::RawHid);
         if (new_route == OutputRoute::RawHid && writer_->paired && !writer_->paired->lightbar_init_done.load()) {
             writer_->pending.pending_lightbar_init = true;
@@ -790,6 +817,7 @@ private:
         if (writer_->paired_revision != writer_->topology_revision.load()) {
             return;
         }
+        writer_->current_route = devices_[slot]->route;
         writer_->pending.merge_dirty(dirty, state);
         writer_->pending.pending_lightbar_init |= initialize_lightbar && !writer_->paired->lightbar_init_done.load();
         writer_->changed.notify_one();

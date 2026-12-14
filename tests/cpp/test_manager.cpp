@@ -433,7 +433,7 @@ void route_prunes_stale_hid_fields() {
     f.manager.set_rumble(0.5, 0.5);
     f.manager.flush();
 
-    // Switch back to AUTO and set blue + reset before the writer drains.
+    // Switch back to AUTO and set blue before the writer drains.
     f.manager.set_output_route(0); // AUTO
     f.manager.set_lightbar({0, 0, 1});
     f.manager.set_player_leds(4);
@@ -481,6 +481,36 @@ void route_prunes_stale_hid_fields() {
         CHECK((after_both[i].dirty & (DIRTY_LEFT_TRIGGER | DIRTY_RIGHT_TRIGGER | DIRTY_LIGHTBAR)) == 0);
     }
     CHECK((after_both.back().dirty & DIRTY_PLAYER_LEDS) != 0 && after_both.back().report[43] == (8 | 0x20));
+
+    // Multi-hop RAW -> AUTO -> BOTH and RAW -> BOTH -> AUTO before drain must preserve raw (0, 0) rumble stop.
+    for (const auto hops : {std::pair<int, int>{0, 2}, std::pair<int, int>{2, 0}}) {
+        Fixture f3(MockMode::MacOS);
+        f3.mock->connect(10);
+        f3.mock->set_raw_devices({10});
+        f3.manager.poll(0);
+        CHECK(f3.mock->wait_idle(10));
+        f3.manager.set_output_route(1);
+        f3.manager.set_rumble(0.7, 0.7);
+        f3.manager.flush();
+        CHECK(f3.mock->wait_idle(10));
+
+        f3.mock->block_writes(10);
+        f3.manager.set_player_leds(1);
+        f3.manager.flush();
+        CHECK(f3.mock->wait_for_blocked_write(10));
+
+        f3.manager.set_output_route(hops.first);
+        f3.manager.set_output_route(hops.second);
+        f3.manager.flush();
+        const auto before_hop = f3.probe->snapshot().writes.size();
+        f3.probe->release_blocked_writes();
+        CHECK(f3.mock->wait_idle(10));
+        const auto after_hop = f3.probe->snapshot().writes;
+        CHECK(after_hop.size() > before_hop);
+        const auto &clear_write = after_hop.back();
+        CHECK((clear_write.dirty & DIRTY_RUMBLE) != 0);
+        CHECK(clear_write.report[2] == 0 && clear_write.report[3] == 0);
+    }
 }
 } // namespace
 

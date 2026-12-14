@@ -162,7 +162,12 @@ struct PendingWriteSlot {
     }
 
     void prune_for_route(uint32_t allowed_mask, bool allow_lightbar_init) {
+        const bool preserve_rumble_clear =
+            (pending_dirty & DIRTY_RUMBLE) != 0 && pending_state.rumble == RumbleState{};
         pending_dirty &= allowed_mask;
+        if (preserve_rumble_clear) {
+            pending_dirty |= DIRTY_RUMBLE;
+        }
         if (!allow_lightbar_init) {
             pending_lightbar_init = false;
         }
