@@ -1,0 +1,14 @@
+[configuration]
+
+entry_symbol = "godot_dualsense_library_init"
+compatibility_minimum = "4.3"
+reloadable = false
+
+[libraries]
+
+macos.debug = "res://addons/godot_dualsense/bin/libgodot_dualsense.macos.dylib"
+macos.release = "res://addons/godot_dualsense/bin/libgodot_dualsense.macos.dylib"
+linux.debug.x86_64 = "res://addons/godot_dualsense/bin/libgodot_dualsense.linux.x86_64.so"
+linux.release.x86_64 = "res://addons/godot_dualsense/bin/libgodot_dualsense.linux.x86_64.so"
+windows.debug.x86_64 = "res://addons/godot_dualsense/bin/godot_dualsense.windows.x86_64.dll"
+windows.release.x86_64 = "res://addons/godot_dualsense/bin/godot_dualsense.windows.x86_64.dll"

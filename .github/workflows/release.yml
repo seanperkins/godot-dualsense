@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            library: libgodot_dualsense.macos.dylib
+          - os: ubuntu-latest
+            library: libgodot_dualsense.linux.x86_64.so
+          - os: windows-latest
+            library: godot_dualsense.windows.x86_64.dll
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+      DUALSENSE_ENABLE_TEST_HOOKS: 'OFF'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev
+      - name: Build and run C++ tests
+        shell: bash
+        run: ./scripts/build.sh
+      - name: Verify Linux rule and module pinning
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          udevadm verify packaging/70-dualsense.rules
+          dynamic_section="$(readelf -d addons/godot_dualsense/bin/libgodot_dualsense.linux.x86_64.so)"
+          grep -q NODELETE <<< "$dynamic_section"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.os }}
+          path: addons/godot_dualsense/bin/${{ matrix.library }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: addons/godot_dualsense/bin
+          merge-multiple: true
+      - name: Package the addon
+        shell: bash
+        run: |
+          archive="godot-dualsense-${GITHUB_REF_NAME}.zip"
+          zip -r "$archive" addons/godot_dualsense packaging/70-dualsense.rules LICENSE README.md
+          sha256sum "$archive" > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            godot-dualsense-${{ github.ref_name }}.zip
+            SHA256SUMS.txt
