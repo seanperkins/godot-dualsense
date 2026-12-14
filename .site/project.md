@@ -8,10 +8,13 @@ status: working
 kind: tool
 tags: [Godot, controllers, haptics]
 launched: 2026-12-13
+links:
+  repo: https://github.com/seanperkins/godot-dualsense
 facts:
   platform: [macOS, Linux, Windows]
   tech: [Godot, C++, GDExtension]
   license: MIT
+  builtWith: "C++, Objective-C++, godot-cpp, GameController, CoreHaptics, IOKit, and hidapi"
 ---
 
 - Supports DualSense and DualSense Edge over USB and Bluetooth.
