@@ -1,0 +1,11 @@
+#pragma once
+
+#include "core/backend.h"
+
+#include <memory>
+
+namespace godot_dualsense::platform {
+
+std::unique_ptr<core::DualSenseBackend> create_null_backend();
+
+} // namespace godot_dualsense::platform

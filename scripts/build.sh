@@ -63,5 +63,6 @@ if [[ "$library" == *.dylib ]]; then
     strip -x "$binary"
     codesign --force --sign - "$binary"
     lipo -info "$binary"
-    lipo -verify_arch arm64 x86_64 "$binary"
+    lipo -verify_arch arm64 "$binary"
+    lipo -verify_arch x86_64 "$binary"
 fi
