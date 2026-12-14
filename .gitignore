@@ -1,0 +1,18 @@
+# Build outputs & local caches
+build/
+.tmp/
+.worktrees/
+third_party/
+addons/godot_dualsense/bin/*.dylib
+addons/godot_dualsense/bin/*.so
+addons/godot_dualsense/bin/*.dll
+addons/godot_dualsense/bin/*.lib
+addons/godot_dualsense/bin/*.exp
+addons/godot_dualsense/bin/*.pdb
+
+# Godot local cache
+demo/.godot/
+.godot/
+
+# OS files
+.DS_Store
