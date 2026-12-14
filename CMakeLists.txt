@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 option(DUALSENSE_BUILD_GDEXTENSION "Build the Godot GDExtension" ON)
 option(DUALSENSE_BUILD_TESTS "Build the standalone core tests" ON)
-option(DUALSENSE_ENABLE_TEST_HOOKS "Expose mock injection in Godot" OFF)
 
 if(CMAKE_HOST_APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.3" CACHE STRING "Minimum macOS version")
@@ -48,39 +47,7 @@ endif()
 
 if(DUALSENSE_BUILD_GDEXTENSION)
     set(GODOTCPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/godot-cpp" CACHE PATH "Pinned godot-cpp checkout")
-    set(GODOTCPP_BUILD_PROFILE "" CACHE FILEPATH "Optional godot-cpp build profile")
     add_subdirectory("${GODOTCPP_DIR}" godot-cpp EXCLUDE_FROM_ALL)
-
-    if(GODOTCPP_BUILD_PROFILE)
-        # godot-cpp 4.3 exposes profile filtering through its binding generator.
-        find_package(Python3 REQUIRED COMPONENTS Interpreter)
-        get_filename_component(profile "${GODOTCPP_BUILD_PROFILE}" ABSOLUTE)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${profile}")
-        execute_process(
-            COMMAND "${Python3_EXECUTABLE}" -B -c [=[
-import contextlib
-import sys
-from binding_generator import get_file_list
-
-api, output, profile = sys.argv[1:]
-with contextlib.redirect_stdout(sys.stderr):
-    sources = get_file_list(api, output, sources=True, profile_filepath=profile)
-print(";".join(sources))
-]=]
-                "${GODOTCPP_DIR}/gdextension/extension_api.json" "${CMAKE_CURRENT_BINARY_DIR}/godot-cpp" "${profile}"
-            WORKING_DIRECTORY "${GODOTCPP_DIR}"
-            OUTPUT_VARIABLE profile_sources
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            COMMAND_ERROR_IS_FATAL ANY
-        )
-        get_target_property(binding_sources godot-cpp SOURCES)
-        foreach(source IN LISTS binding_sources)
-            if(source MATCHES "/gen/src/classes/" AND NOT source IN_LIST profile_sources)
-                list(REMOVE_ITEM binding_sources "${source}")
-            endif()
-        endforeach()
-        set_property(TARGET godot-cpp PROPERTY SOURCES "${binding_sources}")
-    endif()
 
     add_library(godot_dualsense SHARED
         src/godot/register_types.cpp
@@ -89,9 +56,6 @@ print(";".join(sources))
         src/platform/null_backend.cpp
     )
     target_link_libraries(godot_dualsense PRIVATE dualsense_core godot-cpp)
-    if(DUALSENSE_ENABLE_TEST_HOOKS)
-        target_compile_definitions(godot_dualsense PRIVATE DUALSENSE_ENABLE_TEST_HOOKS=1)
-    endif()
 
     if(APPLE)
         target_sources(godot_dualsense PRIVATE src/platform/macos_backend.mm)

@@ -1,4 +1,4 @@
-#include "hidapi_backend.h"
+#include "platform_backend.h"
 
 #include "core/hid_protocol.h"
 
@@ -344,7 +344,6 @@ private:
             }
             worker.stop_requested = true;
         }
-        worker.changed.notify_all();
         retired_.push_back(std::move(*device));
         device.reset();
     }

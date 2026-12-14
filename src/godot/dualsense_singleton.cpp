@@ -1,14 +1,7 @@
 #include "dualsense_singleton.h"
 
-#if defined(DUALSENSE_ENABLE_TEST_HOOKS)
-#include "core/mock_backend.h"
-#endif
 #include "platform/null_backend.h"
-#ifdef __APPLE__
-#include "platform/macos_backend.h"
-#else
-#include "platform/hidapi_backend.h"
-#endif
+#include "platform/platform_backend.h"
 
 #include <godot_cpp/classes/display_server.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -58,18 +51,6 @@ void DualSense::shutdown() {
         manager_.reset();
     }
 }
-
-#if defined(DUALSENSE_ENABLE_TEST_HOOKS)
-bool DualSense::use_mock_backend_for_testing() {
-    if (!on_main_thread() || manager_) {
-        return false;
-    }
-    auto backend = std::make_unique<core::MockBackend>();
-    backend->connect(0);
-    manager_ = std::make_unique<core::DualSenseManager>(std::move(backend));
-    return true;
-}
-#endif
 
 void DualSense::_bind_methods() {
     ClassDB::bind_method(D_METHOD("poll"),
@@ -140,9 +121,6 @@ void DualSense::_bind_methods() {
                          &DualSense::get_diagnostics, DEFVAL(0));
     ClassDB::bind_method(D_METHOD("get_backend_diagnostics"),
                          &DualSense::get_backend_diagnostics);
-#if defined(DUALSENSE_ENABLE_TEST_HOOKS)
-    ClassDB::bind_method(D_METHOD("use_mock_backend_for_testing"), &DualSense::use_mock_backend_for_testing);
-#endif
 
     BIND_ENUM_CONSTANT(TRIGGER_LEFT);
     BIND_ENUM_CONSTANT(TRIGGER_RIGHT);

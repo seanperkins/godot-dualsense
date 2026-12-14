@@ -84,7 +84,7 @@ Studio C++ Build Tools on Windows.
 
 The build uses the pinned `godot-cpp` 4.3 API, runs the native CTest suite,
 and places the built library in `addons/godot_dualsense/bin/`. On macOS it
-builds, strips, and ad-hoc signs a universal library. Test hooks default to off.
+builds, strips, and ad-hoc signs a universal library.
 The Godot tests run headless against Godot 4.7. Set `GODOT_BIN` to the engine
 executable if `godot` is unavailable on your PATH.
 

@@ -160,7 +160,24 @@ struct PendingWriteSlot {
         }
         pending_dirty |= dirty;
     }
+
+    void prune_for_route(uint32_t allowed_mask, bool allow_lightbar_init) {
+        pending_dirty &= allowed_mask;
+        if (!allow_lightbar_init) {
+            pending_lightbar_init = false;
+        }
+    }
 };
+
+constexpr uint32_t macos_raw_hid_mask(OutputRoute route) {
+    if (route == OutputRoute::RawHid) {
+        return DIRTY_ALL;
+    }
+    if (route == OutputRoute::Both) {
+        return DIRTY_ALL & ~DIRTY_RUMBLE;
+    }
+    return DIRTY_PLAYER_LEDS | DIRTY_MIC_LED;
+}
 
 struct TouchFinger {
     bool active = false;

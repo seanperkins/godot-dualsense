@@ -55,9 +55,6 @@ public:
 
     explicit DualSense(bool module_pinned = false);
     void shutdown();
-#if defined(DUALSENSE_ENABLE_TEST_HOOKS)
-    bool use_mock_backend_for_testing();
-#endif
 
     void poll();
     void flush();

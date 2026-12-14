@@ -5,16 +5,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root="$PWD"
 dependency="$root/third_party/godot-cpp"
 godot_cpp_sha=fbbf9ec4efd8f1055d00edb8d926eef8ba4c2cce
-test_hooks="${DUALSENSE_ENABLE_TEST_HOOKS:-OFF}"
-case "$test_hooks" in
-    ON|OFF) ;;
-    *) printf 'DUALSENSE_ENABLE_TEST_HOOKS must be ON or OFF.\n' >&2; exit 1 ;;
-esac
-
-if [[ ! -f "$root/CMakeLists.txt" ]]; then
-    printf 'Missing CMakeLists.txt. Build from the complete source checkout.\n' >&2
-    exit 1
-fi
 
 case "$(uname -s)" in
     Darwin)
@@ -50,7 +40,6 @@ cmake -S "$root" -B "$build" \
     -DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE="$artifacts" \
     -DDUALSENSE_BUILD_GDEXTENSION=ON \
     -DDUALSENSE_BUILD_TESTS=ON \
-    -DDUALSENSE_ENABLE_TEST_HOOKS="$test_hooks" \
     -DGODOTCPP_DIR="$dependency" \
     ${platform_args[@]+"${platform_args[@]}"}
 cmake --build "$build" --config Release --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"

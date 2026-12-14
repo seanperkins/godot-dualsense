@@ -27,6 +27,21 @@ var _failures := 0
 var _device_events := 0
 
 
+class CountingSingleton extends Object:
+	var polls := 0
+	var flushes := 0
+	var resets := 0
+
+	func poll() -> void:
+		polls += 1
+
+	func flush() -> void:
+		flushes += 1
+
+	func reset_all() -> void:
+		resets += 1
+
+
 func _initialize() -> void:
 	call_deferred(&"_run")
 
@@ -76,7 +91,28 @@ func _run() -> void:
 	_check(ds.call(&"get_device_count") == 0, "device count stays zero after output calls")
 	_check(ds.call(&"get_backend_diagnostics").get("backend") == "null", "backend stays null")
 	_check(_device_events == 0, "headless emits no device events")
+	await _check_poller_runs_while_paused()
 	_finish()
+
+
+func _check_poller_runs_while_paused() -> void:
+	var poller_script: GDScript = load("res://addons/godot_dualsense/dualsense_poller.gd")
+	var poller: Node = poller_script.new()
+	var fake := CountingSingleton.new()
+	poller.set(&"_ds", fake)
+	root.add_child(poller)
+	paused = true
+	_check(poller.process_mode == Node.PROCESS_MODE_ALWAYS, "poller uses PROCESS_MODE_ALWAYS")
+	_check(poller.can_process(), "poller stays active when SceneTree is paused")
+	await process_frame
+	await process_frame
+	await process_frame
+	_check(fake.polls >= 2, "poller calls poll() while paused")
+	_check(fake.flushes >= 2, "poller flushes while paused")
+	paused = false
+	root.remove_child(poller)
+	poller.free()
+	fake.free()
 
 
 func _check_inactive_device_queries(ds: Object, id: int) -> void:

@@ -23,7 +23,6 @@ jobs:
     timeout-minutes: 30
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 2
-      DUALSENSE_ENABLE_TEST_HOOKS: 'OFF'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

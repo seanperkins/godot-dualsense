@@ -14,13 +14,26 @@ namespace {
 void crc_and_framing() {
     const uint8_t reference[] = {'1','2','3','4','5','6','7','8','9'};
     CHECK(crc32_ieee(reference, sizeof(reference)) == 0xCBF43926u);
-    const CommonReport common{};
+    CommonReport common{};
+    common[0] = 0x0f;
+    common[10] = 0x21;
+    common[44] = 0xaa;
+    common[46] = 0x55;
     auto usb = build_usb_output(common);
-    CHECK(usb.size() == 48 && usb[0] == 0x02 && usb[47] == 0);
+    CHECK(usb.size() == 48 && usb[0] == 0x02);
+    CHECK(usb[1] == 0x0f && usb[11] == 0x21 && usb[45] == 0xaa && usb[47] == 0x55);
     auto bt = build_bt_output(common, 0x31);
     CHECK(bt.size() == 78 && bt[0] == 0x31 && bt[1] == 0x10 && bt[2] == 0x10);
-    CHECK(std::all_of(bt.begin() + 3, bt.begin() + 74, [](auto byte) { return byte == 0; }));
-    CHECK(bt[74] == 0x1c && bt[75] == 0xf5 && bt[76] == 0x29 && bt[77] == 0x5f);
+    CHECK(bt[3] == 0x0f && bt[13] == 0x21 && bt[47] == 0xaa && bt[49] == 0x55);
+    CHECK(std::all_of(bt.begin() + 50, bt.begin() + 74, [](auto byte) { return byte == 0; }));
+    std::array<uint8_t, 75> bt_crc_input{0xa2};
+    std::copy_n(bt.begin(), 74, bt_crc_input.begin() + 1);
+    const auto expected_crc = crc32_ieee(bt_crc_input.data(), bt_crc_input.size());
+    for (int i = 0; i < 4; ++i) {
+        CHECK(bt[74 + i] == static_cast<uint8_t>(expected_crc >> (8 * i)));
+    }
+    const auto zero_bt = build_bt_output(CommonReport{}, 0x31);
+    CHECK(zero_bt[74] == 0x1c && zero_bt[75] == 0xf5 && zero_bt[76] == 0x29 && zero_bt[77] == 0x5f);
 }
 
 void triggers() {
@@ -104,6 +117,11 @@ void input_reports() {
     CHECK(!decode_usb_input(usb.data(), 10, decoded));
     CHECK(!decode_usb_input(nullptr, 64, decoded));
     CHECK(!decode_bt_input(nullptr, 78, decoded));
+    auto bad_usb_id = usb;
+    bad_usb_id[0] = 0x02;
+    bad_usb_id[1 + 9] = 0;
+    CHECK(!decode_usb_input(bad_usb_id.data(), bad_usb_id.size(), decoded));
+    CHECK(decoded.touchpad_pressed && decoded.mute_pressed);
 
     std::array<uint8_t, 78> bt{0x31, 0xb0};
     std::copy(usb.begin() + 1, usb.end(), bt.begin() + 2);
@@ -114,6 +132,12 @@ void input_reports() {
     CHECK(decoded.touch[0].active && !decoded.touch[1].active);
     CHECK(decoded.battery_state == BatteryState::Charging && decoded.battery_level == 1);
     CHECK(!decode_bt_input(bt.data(), 60, decoded));
+    auto bad_bt_id = bt;
+    bad_bt_id[0] = 0x32;
+    bad_bt_id[2 + 9] = 0;
+    sign_input(bad_bt_id);
+    CHECK(!decode_bt_input(bad_bt_id.data(), bad_bt_id.size(), decoded));
+    CHECK(decoded.touchpad_pressed && decoded.mute_pressed && decoded.battery_state == BatteryState::Charging);
     bt[11] = 0;
     CHECK(!decode_bt_input(bt.data(), bt.size(), decoded));
     CHECK(decoded.mute_pressed && decoded.battery_state == BatteryState::Charging);

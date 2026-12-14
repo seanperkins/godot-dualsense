@@ -4,8 +4,9 @@ var _ds: Object
 
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	process_priority = -100
-	if Engine.has_singleton(&"DualSense"):
+	if _ds == null and Engine.has_singleton(&"DualSense"):
 		_ds = Engine.get_singleton(&"DualSense")
 	set_process(_ds != null)
 

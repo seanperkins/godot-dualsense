@@ -413,6 +413,75 @@ void removal_and_read_failure() {
     CHECK(events.size() == 1 && !events[0].connected);
     CHECK(hid.probe->snapshot().handle_releases == 1 && hid.probe->snapshot().writes.size() == writes_before);
 }
+
+void route_prunes_stale_hid_fields() {
+    Fixture f(MockMode::MacOS);
+    f.mock->connect(10);
+    f.mock->set_raw_devices({10});
+    f.manager.poll(0);
+    CHECK(f.mock->wait_idle(10));
+
+    // Block writer with an in-flight LED write so subsequent RAW_HID fields stay queued.
+    f.mock->block_writes(10);
+    f.manager.set_player_leds(1);
+    f.manager.flush();
+    CHECK(f.mock->wait_for_blocked_write(10));
+
+    f.manager.set_output_route(1); // RAW_HID
+    f.manager.set_lightbar({1, 0, 0});
+    f.manager.set_trigger_feedback(1, 0.2, 0.8);
+    f.manager.set_rumble(0.5, 0.5);
+    f.manager.flush();
+
+    // Switch back to AUTO and set blue + reset before the writer drains.
+    f.manager.set_output_route(0); // AUTO
+    f.manager.set_lightbar({0, 0, 1});
+    f.manager.set_player_leds(4);
+    f.manager.flush();
+    const auto before_release = f.probe->snapshot().writes.size();
+    f.probe->release_blocked_writes();
+    CHECK(f.mock->wait_idle(10));
+
+    const auto writes = f.probe->snapshot().writes;
+    CHECK(writes.size() > before_release);
+    for (std::size_t i = before_release; i < writes.size(); ++i) {
+        CHECK(!writes[i].lightbar_init);
+        CHECK((writes[i].dirty & (DIRTY_LEFT_TRIGGER | DIRTY_RIGHT_TRIGGER | DIRTY_LIGHTBAR)) == 0);
+    }
+    const auto &drained = writes.back();
+    CHECK((drained.dirty & DIRTY_RUMBLE) != 0);
+    CHECK(drained.report[2] == 0 && drained.report[3] == 0);
+    CHECK((drained.dirty & DIRTY_PLAYER_LEDS) != 0 && drained.report[43] == (4 | 0x20));
+
+    Fixture f2(MockMode::MacOS);
+    f2.mock->connect(10);
+    f2.mock->set_raw_devices({10});
+    f2.manager.poll(0);
+    CHECK(f2.mock->wait_idle(10));
+    f2.mock->block_writes(10);
+    f2.manager.set_player_leds(2);
+    f2.manager.flush();
+    CHECK(f2.mock->wait_for_blocked_write(10));
+
+    f2.manager.set_output_route(2); // BOTH
+    f2.manager.set_trigger_feedback(0, 0.1, 0.9);
+    f2.manager.set_lightbar({0, 1, 0});
+    f2.manager.flush();
+
+    f2.manager.set_output_route(0); // AUTO
+    f2.manager.set_player_leds(8);
+    f2.manager.flush();
+    const auto before_both = f2.probe->snapshot().writes.size();
+    f2.probe->release_blocked_writes();
+    CHECK(f2.mock->wait_idle(10));
+    const auto after_both = f2.probe->snapshot().writes;
+    CHECK(after_both.size() > before_both);
+    for (std::size_t i = before_both; i < after_both.size(); ++i) {
+        CHECK(!after_both[i].lightbar_init);
+        CHECK((after_both[i].dirty & (DIRTY_LEFT_TRIGGER | DIRTY_RIGHT_TRIGGER | DIRTY_LIGHTBAR)) == 0);
+    }
+    CHECK((after_both.back().dirty & DIRTY_PLAYER_LEDS) != 0 && after_both.back().report[43] == (8 | 0x20));
+}
 } // namespace
 
 void run_manager_tests() {
@@ -428,4 +497,5 @@ void run_manager_tests() {
     run_case("pinned HID shutdown retains global state across two detaches", pinned_hid_shutdown);
     run_case("unpinned timeout joins the blocked worker", unpinned_shutdown);
     run_case("macOS removal and hidapi read failure preserve ownership", removal_and_read_failure);
+    run_case("route switch prunes disallowed queued HID fields", route_prunes_stale_hid_fields);
 }

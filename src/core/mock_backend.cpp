@@ -316,9 +316,14 @@ void MockBackend::on_route_changing(int backend_slot, OutputRoute old_route, Out
     if (auto *worker = find_worker(backend_slot)) {
         ++probe_->observation_.route_changes;
         worker->route = new_route;
-        if (mode_ == MockMode::MacOS && old_route == OutputRoute::RawHid && worker->paired) {
-            worker->pending.merge_dirty(DIRTY_RUMBLE, OutputState{});
-            probe_->changed_.notify_all();
+        if (mode_ == MockMode::MacOS && worker->paired) {
+            worker->pending.prune_for_route(macos_raw_hid_mask(new_route), new_route == OutputRoute::RawHid);
+            if (old_route == OutputRoute::RawHid && new_route != OutputRoute::RawHid) {
+                worker->pending.merge_dirty(DIRTY_RUMBLE, OutputState{});
+            }
+            if (worker->pending.pending_dirty != 0 || worker->pending.pending_lightbar_init) {
+                probe_->changed_.notify_all();
+            }
         }
     }
 }
@@ -446,8 +451,8 @@ void MockBackend::shutdown() {
         ++observation.joined;
     }
 
-    observation.shutdown_steps.push_back(3); // Remove observers.
-    observation.shutdown_steps.push_back(4); // Stop engines and clear callbacks.
+    observation.shutdown_steps.push_back(3);
+    observation.shutdown_steps.push_back(4);
     observation.shutdown_steps.push_back(5);
     if (mode_ == MockMode::HidApi && !detached_any) {
         ++observation.hid_exits;

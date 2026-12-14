@@ -1,4 +1,4 @@
-#include "macos_backend.h"
+#include "platform_backend.h"
 
 #include "core/hid_protocol.h"
 
@@ -143,6 +143,8 @@ struct MacDevice {
     std::array<HapticEngine, 5> haptic_engines;
     std::array<id<CHHapticAdvancedPatternPlayer>, 2> rumble_players{};
     RumbleState applied_rumble;
+    std::array<bool, 2> rumble_failed{};
+    std::optional<Clock::time_point> rumble_retry_at;
     bool rumble_needs_sync = false;
     std::vector<OneShot> one_shots;
     uint64_t haptics_played = 0;
@@ -214,6 +216,8 @@ void stop_rumble(MacDevice &device) {
         player = nil;
     }
     device.applied_rumble = {};
+    device.rumble_failed = {};
+    device.rumble_retry_at.reset();
     device.rumble_needs_sync = false;
 }
 
@@ -246,34 +250,45 @@ bool needs_rumble_restart(MacDevice &device) {
            (device.rumble_players[1] && engine_slot(device, HapticLocality::Right).engine_needs_restart->load());
 }
 
-void start_rumble_player(MacDevice &device, int index, HapticLocality locality, double strength, double sharpness) {
+bool start_rumble_player(MacDevice &device, int index, HapticLocality locality, double strength, double sharpness) {
     if (strength <= 0) {
-        return;
+        return true;
     }
     CHHapticEngine *engine = start_engine(device, locality);
     if (!engine) {
-        return;
+        return false;
     }
     NSError *error = nil;
     CHHapticPattern *pattern = make_pattern(strength, sharpness, 1.0, &error);
     id<CHHapticAdvancedPatternPlayer> player = pattern ? [engine createAdvancedPlayerWithPattern:pattern error:&error] : nil;
+    if (!player) {
+        record_error(device, error);
+        return false;
+    }
     player.loopEnabled = YES;
     player.loopEnd = 1.0;
     if (![player startAtTime:CHHapticTimeImmediate error:&error]) {
         record_error(device, error);
-        return;
+        return false;
     }
     device.rumble_players[index] = player;
+    return true;
 }
 
 void set_rumble(MacDevice &device, RumbleState rumble) {
-    if (rumble == device.applied_rumble && !device.rumble_needs_sync && !needs_rumble_restart(device)) {
+    const bool any_failed = device.rumble_failed[0] || device.rumble_failed[1];
+    if (rumble == device.applied_rumble && !device.rumble_needs_sync && !any_failed && !needs_rumble_restart(device)) {
         return;
     }
     stop_rumble(device);
-    start_rumble_player(device, 0, HapticLocality::Left, rumble.strong, 0.15);
-    start_rumble_player(device, 1, HapticLocality::Right, rumble.weak, 0.85);
-    device.applied_rumble = rumble;
+    const bool left_ok = start_rumble_player(device, 0, HapticLocality::Left, rumble.strong, 0.15);
+    const bool right_ok = start_rumble_player(device, 1, HapticLocality::Right, rumble.weak, 0.85);
+    device.applied_rumble.strong = left_ok ? rumble.strong : 0.0;
+    device.applied_rumble.weak = right_ok ? rumble.weak : 0.0;
+    device.rumble_failed = {!left_ok, !right_ok};
+    if (!left_ok || !right_ok) {
+        device.rumble_retry_at = Clock::now() + 250ms;
+    }
 }
 
 void set_trigger(GCDualSenseAdaptiveTrigger *trigger, const TriggerEffect &effect) {
@@ -310,7 +325,6 @@ InputState read_input(GCController *controller) {
         result.touch[i] = {position.x != 0 || position.y != 0, position};
     }
     result.touchpad_pressed = gamepad.touchpadButton.isPressed;
-    result.mute_pressed = false;
     if (GCMotion *motion = controller.motion) {
         const bool has_gravity_and_user = motion.hasGravityAndUserAcceleration;
         Vec3 gravity, user, total;
@@ -349,18 +363,6 @@ uint16_t controller_product_id(GCController *controller) {
         ? kProductIdDualSenseEdge : kProductIdDualSense;
 }
 
-constexpr uint32_t gc_effects = DIRTY_LEFT_TRIGGER | DIRTY_RIGHT_TRIGGER | DIRTY_LIGHTBAR;
-constexpr uint32_t led_effects = DIRTY_PLAYER_LEDS | DIRTY_MIC_LED;
-
-uint32_t raw_effects(OutputRoute route) {
-    switch (route) {
-        case OutputRoute::Auto: return led_effects;
-        case OutputRoute::RawHid: return DIRTY_ALL;
-        case OutputRoute::Both: return gc_effects | led_effects;
-    }
-    return 0;
-}
-
 class MacOSBackend final : public DualSenseBackend {
 public:
     explicit MacOSBackend(bool module_pinned) : module_pinned_(module_pinned) {}
@@ -384,7 +386,7 @@ public:
         {
             std::lock_guard lock(writer_->mutex);
             if (paired_slot_ >= 0 && writer_->paired_revision == writer_->topology_revision.load()) {
-                writer_->pending.merge_dirty(raw_effects(devices_[paired_slot_]->route), {});
+                writer_->pending.merge_dirty(macos_raw_hid_mask(devices_[paired_slot_]->route), {});
             }
             writer_->stop_requested = true;
         }
@@ -441,6 +443,10 @@ public:
                                    [now](const auto &shot) { return now >= shot.ends_at; }),
                     device->one_shots.end());
                 device->rumble_needs_sync |= needs_rumble_restart(*device);
+                if (device->rumble_retry_at && now >= *device->rumble_retry_at) {
+                    device->rumble_retry_at.reset();
+                    device->rumble_needs_sync = true;
+                }
                 const auto *hid = slot == paired_slot_ ? writer_->paired.get() : nullptr;
                 devices_out.push_back({slot, device->generation,
                                        hid ? hid->product_id : controller_product_id(device->controller),
@@ -451,8 +457,26 @@ public:
         }
     }
 
+    MacDevice *find_device(int slot) {
+        if (slot < 0 || slot >= kMaxDevices || !devices_[slot]) {
+            return nullptr;
+        }
+        return &*devices_[slot];
+    }
+
+    const MacDevice *find_device(int slot) const {
+        if (slot < 0 || slot >= kMaxDevices || !devices_[slot]) {
+            return nullptr;
+        }
+        return &*devices_[slot];
+    }
+
     void apply_output(int slot, const OutputState &state, uint32_t dirty, OutputRoute route, bool) override {
-        auto &device = *devices_[slot];
+        auto *found = find_device(slot);
+        if (!found) {
+            return;
+        }
+        auto &device = *found;
         device.route = route;
         if (route != OutputRoute::RawHid) {
             GCDualSenseGamepad *gamepad = (GCDualSenseGamepad *)device.controller.extendedGamepad;
@@ -470,17 +494,18 @@ public:
                 set_rumble(device, state.rumble);
             }
         }
-        queue_write(slot, state, dirty & raw_effects(route), route == OutputRoute::RawHid);
+        queue_write(slot, state, dirty & macos_raw_hid_mask(route), route == OutputRoute::RawHid);
     }
 
     bool uses_hid_rumble(int, OutputRoute route) const override { return route == OutputRoute::RawHid; }
 
     bool play_native_haptic(int slot, HapticLocality locality, double intensity, double sharpness,
                             double duration) override {
-        auto &device = *devices_[slot];
-        if (device.route == OutputRoute::RawHid) {
+        auto *found = find_device(slot);
+        if (!found || found->route == OutputRoute::RawHid) {
             return false;
         }
+        auto &device = *found;
         CHHapticEngine *engine = start_engine(device, locality);
         if (!engine) {
             return false;
@@ -499,17 +524,38 @@ public:
         return true;
     }
 
-    void stop_haptics(int slot) override { stop_all_players(*devices_[slot]); }
+    void stop_haptics(int slot) override {
+        if (auto *device = find_device(slot)) {
+            stop_all_players(*device);
+        }
+    }
 
     void on_route_changing(int slot, OutputRoute old_route, OutputRoute new_route) override {
-        auto &device = *devices_[slot];
+        auto *found = find_device(slot);
+        if (!found) {
+            return;
+        }
+        auto &device = *found;
         device.route = new_route;
         if (new_route == OutputRoute::RawHid) {
             stop_rumble(device);
-            queue_write(slot, {}, 0, true);
         }
-        if (old_route == OutputRoute::RawHid) {
-            queue_write(slot, {}, DIRTY_RUMBLE, false);
+        if (slot != paired_slot_) {
+            return;
+        }
+        std::lock_guard lock(writer_->mutex);
+        if (writer_->paired_revision != writer_->topology_revision.load()) {
+            return;
+        }
+        writer_->pending.prune_for_route(macos_raw_hid_mask(new_route), new_route == OutputRoute::RawHid);
+        if (new_route == OutputRoute::RawHid && writer_->paired && !writer_->paired->lightbar_init_done.load()) {
+            writer_->pending.pending_lightbar_init = true;
+        }
+        if (old_route == OutputRoute::RawHid && new_route != OutputRoute::RawHid) {
+            writer_->pending.merge_dirty(DIRTY_RUMBLE, {});
+        }
+        if (writer_->pending.pending_dirty != 0 || writer_->pending.pending_lightbar_init) {
+            writer_->changed.notify_one();
         }
     }
 
@@ -518,7 +564,11 @@ public:
     }
 
     DeviceDiagnostics get_device_diagnostics(int slot) const override {
-        const auto &device = *devices_[slot];
+        const auto *found = find_device(slot);
+        if (!found) {
+            return {};
+        }
+        const auto &device = *found;
         DeviceDiagnostics result;
         result.backend = "macos";
         result.haptics_played = device.haptics_played;
